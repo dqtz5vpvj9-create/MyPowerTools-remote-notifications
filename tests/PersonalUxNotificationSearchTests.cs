@@ -28,6 +28,49 @@ public sealed class PersonalUxNotificationSearchTests
         Assert.Contains(diagnostic, vm.TechnicalErrorDetails);
     }
 
+    [AvaloniaFact]
+    public async Task Canceled_manual_sync_releases_running_state()
+    {
+        using var cancellation = new CancellationTokenSource();
+        var snapshot = Snapshot();
+        var service = new ControlledService();
+        var vm = new RemoteNotificationsViewModel(snapshot, new MemoryStore(snapshot),
+            settingsStore: new SettingsStore(), serviceClient: service);
+        var previousState = vm.ConnectionState;
+        var poll = vm.PollAsync(cancellation.Token);
+        cancellation.Cancel();
+        service.Response.SetException(new IOException("Cancelled RPC"));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => poll);
+        Assert.False(vm.IsPolling);
+        Assert.Equal(previousState, vm.ConnectionState);
+    }
+
+    [AvaloniaFact]
+    public async Task Detached_observer_cannot_publish_late_transport_failure()
+    {
+        var snapshot = Snapshot();
+        var service = new ControlledService();
+        var vm = new RemoteNotificationsViewModel(snapshot, new MemoryStore(snapshot),
+            settingsStore: new SettingsStore(), serviceClient: service);
+        vm.Activate();
+        var old = service.Response;
+        vm.Deactivate();
+        service.Response = new();
+        vm.Activate();
+        old.SetException(new IOException("Cancelled RPC"));
+        await Avalonia.Threading.Dispatcher.UIThread.InvokeAsync(() => { }, Avalonia.Threading.DispatcherPriority.Background);
+        Assert.DoesNotContain("Cancelled RPC", vm.LastError);
+        vm.Deactivate();
+        service.Response.SetCanceled();
+    }
+
+    private sealed class ControlledService : IRemoteNotificationsServiceClient
+    {
+        public TaskCompletionSource<RemoteNotificationsServiceState> Response { get; set; } = new();
+        public Task<RemoteNotificationsServiceState> GetStateAsync(CancellationToken cancellationToken = default) => Response.Task;
+        public Task<RemoteNotificationsServiceState> PollAsync(CancellationToken cancellationToken = default) => Response.Task;
+    }
+
     private sealed class FailedPoller(string diagnostic) : IRemoteNotificationPoller
     {
         public Task<RemoteNotificationPullResult> PullAsync(string since, CancellationToken cancellationToken = default) =>

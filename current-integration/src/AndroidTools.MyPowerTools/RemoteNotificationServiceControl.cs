@@ -47,6 +47,8 @@ internal static class RemoteNotificationServiceControl
             }
 
             await WriteFrameAsync(stream, request, timeout.Token).ConfigureAwait(false);
+            if (command == "poll")
+                timeout.CancelAfter(RemoteNotifications.Surface.Services.RemoteNotificationHttpPoller.ServicePollDeadline);
             var response = await ReadFrameAsync(stream, timeout.Token).ConfigureAwait(false);
             var ok = response["ok"] is JsonValue okValue &&
                 okValue.TryGetValue<bool>(out var accepted) &&

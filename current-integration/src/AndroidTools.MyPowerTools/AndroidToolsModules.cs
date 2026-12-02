@@ -1324,7 +1324,7 @@ public sealed class AndroidToolsSharedRuntime
             stdoutTask = PumpCapturedLinesAsync(process.StandardOutput, stdout, linked.Token);
             stderrTask = PumpCapturedLinesAsync(process.StandardError, stderr, linked.Token);
             await process.WaitForExitAsync(linked.Token);
-            await Task.WhenAll(stdoutTask, stderrTask);
+            await Task.WhenAll(stdoutTask, stderrTask).WaitAsync(linked.Token);
             return new ShellRunResult(
                 process.ExitCode,
                 Trim(stdout.Text),
@@ -1372,7 +1372,8 @@ public sealed class AndroidToolsSharedRuntime
             FullMode = BoundedChannelFullMode.Wait
         });
 
-        _ = Task.Run(async () =>
+        using var readerLifetime = new CancellationTokenSource();
+        var producer = Task.Run(async () =>
         {
             var sequence = 0;
             var started = Stopwatch.StartNew();
@@ -1380,7 +1381,7 @@ public sealed class AndroidToolsSharedRuntime
             var stderr = new BoundedShellOutput(MaxShellOutputBytesPerStream);
             var eventLimiter = new ShellStreamEventLimiter(MaxShellStreamLineEvents);
             Process? process = null;
-            using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, readerLifetime.Token);
             linked.CancelAfter(timeout);
 
             try
@@ -1391,8 +1392,9 @@ public sealed class AndroidToolsSharedRuntime
                     "progress",
                     $"Starting shell command '{command.Id}'.",
                     NextSequence(),
-                    false), cancellationToken);
+                    false), linked.Token);
 
+                linked.Token.ThrowIfCancellationRequested();
                 var psi = CreateShellProcessStartInfo(command.Command);
                 process = Process.Start(psi);
                 if (process is null)
@@ -1404,7 +1406,7 @@ public sealed class AndroidToolsSharedRuntime
                 var stdoutTask = PumpLinesAsync(process.StandardOutput, "stdout", stdout, eventLimiter, channel.Writer, request, NextSequence, linked.Token);
                 var stderrTask = PumpLinesAsync(process.StandardError, "stderr", stderr, eventLimiter, channel.Writer, request, NextSequence, linked.Token);
                 await process.WaitForExitAsync(linked.Token);
-                await Task.WhenAll(stdoutTask, stderrTask);
+                await Task.WhenAll(stdoutTask, stderrTask).WaitAsync(linked.Token);
                 await WriteFinalAsync(new ShellRunResult(
                     process.ExitCode,
                     Trim(stdout.Text),
@@ -1476,7 +1478,7 @@ public sealed class AndroidToolsSharedRuntime
                     result.Success ? result.Output : result.Error?.Message ?? "Command failed.",
                     NextSequence(),
                     true,
-                    result), CancellationToken.None);
+                    result), readerLifetime.Token);
             }
 
             async Task WriteCancelledAsync(string message)
@@ -1495,7 +1497,7 @@ public sealed class AndroidToolsSharedRuntime
                     message,
                     NextSequence(),
                     true,
-                    result), CancellationToken.None);
+                    result), readerLifetime.Token);
             }
 
             int NextSequence()
@@ -1504,9 +1506,16 @@ public sealed class AndroidToolsSharedRuntime
             }
         }, CancellationToken.None);
 
-        await foreach (var evt in channel.Reader.ReadAllAsync(cancellationToken))
+        try
         {
-            yield return evt;
+            await foreach (var evt in channel.Reader.ReadAllAsync(cancellationToken))
+                yield return evt;
+        }
+        finally
+        {
+            await readerLifetime.CancelAsync();
+            try { await producer; }
+            catch (OperationCanceledException) when (readerLifetime.IsCancellationRequested) { }
         }
     }
 

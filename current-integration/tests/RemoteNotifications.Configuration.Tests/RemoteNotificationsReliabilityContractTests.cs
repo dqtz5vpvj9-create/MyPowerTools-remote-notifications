@@ -11,7 +11,7 @@ public sealed class RemoteNotificationsReliabilityContractTests
             "RemoteNotifications.Service",
             "Program.cs"));
 
-        Assert.Contains("if (RunOnePollCycle(state, desktopNotifications, startupBackfillPending))", worker, StringComparison.Ordinal);
+        Assert.Contains("if (RunOnePollCycle(state, desktopNotifications, cts.Token, startupBackfillPending))", worker, StringComparison.Ordinal);
         Assert.Contains("settingsStore.LoadValidation()", worker, StringComparison.Ordinal);
         Assert.Contains("return pull.IsSuccess;", worker, StringComparison.Ordinal);
         // The cursor is now resolved once per snapshot and cached on the worker state rather than

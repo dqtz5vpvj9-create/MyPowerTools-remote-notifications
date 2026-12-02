@@ -22,6 +22,9 @@ sealed partial class RemoteNotificationHttpPoller : IRemoteNotificationPoller
     private const int PullLimit = 20;
     private const int MaximumAttempts = 3;
     private static readonly TimeSpan RequestTimeout = TimeSpan.FromSeconds(15);
+    // A manual request can queue behind one background pull and then do its own pull.
+    internal static readonly TimeSpan ServicePollDeadline =
+        RequestTimeout * (2 * MaximumAttempts) + TimeSpan.FromSeconds(15);
     private static HttpClient _sharedHttpClient = CreateHttpClient();
 
     private static HttpClient CreateHttpClient() => new(new SocketsHttpHandler

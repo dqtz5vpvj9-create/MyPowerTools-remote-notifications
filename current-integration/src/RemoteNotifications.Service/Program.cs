@@ -1,13 +1,9 @@
-using System.Buffers.Binary;
 using System.Globalization;
-using System.IO.Pipes;
-using System.Net.Sockets;
 using System.Net.NetworkInformation;
 using System.Threading.Channels;
 using System.Security;
 using System.Text.Json;
 using System.Text.Json.Nodes;
-using MyPowerTools.Ipc;
 using MyPowerTools.Abstractions;
 using MyPowerTools.Platform.Abstractions;
 using MyPowerTools.RemoteNotifications.Configuration;
@@ -69,7 +65,8 @@ Console.CancelKeyPress += (_, e) =>
     e.Cancel = true;
     cts.Cancel();
 };
-AppDomain.CurrentDomain.ProcessExit += (_, _) => cts.Cancel();
+void OnProcessExit(object? sender, EventArgs args) => cts.Cancel();
+AppDomain.CurrentDomain.ProcessExit += OnProcessExit;
 
 var pid = Environment.ProcessId;
 Console.WriteLine($"RemoteNotifications.Service starting pid={pid} endpoint={socketPath ?? pipeName}");
@@ -81,15 +78,35 @@ void NetworkChanged(object? sender, EventArgs args)
     RemoteNotificationHttpPoller.ResetConnectionsAfterNetworkChange();
     networkChanges.Writer.TryWrite(0);
 }
-if (OperatingSystem.IsMacOS()) NetworkChange.NetworkAddressChanged += NetworkChanged;
+NetworkChange.NetworkAddressChanged += NetworkChanged;
 
 var state = new WorkerState();
 var pollGate = new object();
 var startupBackfillPending = true;
-var pipeCts = CancellationTokenSource.CreateLinkedTokenSource(cts.Token);
-_ = Task.Run(() => socketPath is null
-    ? ServeControlPipe(pipeName, state, pollGate, desktopNotifications, pipeCts.Token)
-    : ServeControlSocket(socketPath, state, pollGate, desktopNotifications, pipeCts.Token));
+using var pipeCts = CancellationTokenSource.CreateLinkedTokenSource(cts.Token);
+object? HandleCommand(JsonDocument request, string command, CancellationToken cancellationToken) => command switch
+{
+    "ping" => new { pong = true },
+    "state" or "get_state" => state.ToStateObject(),
+    "poll" => HandlePoll(state, pollGate, desktopNotifications, cancellationToken),
+    "inject" => HandleInject(request, state, pollGate, desktopNotifications, cancellationToken),
+    _ => null
+};
+
+var controlTask = Task.Run(async () =>
+{
+    try
+    {
+        if (socketPath is null)
+            await NotificationControlServer.ServeControlPipe(pipeName, HandleCommand, pipeCts.Token);
+        else
+            await NotificationControlServer.ServeControlSocket(socketPath, HandleCommand, pipeCts.Token);
+    }
+    finally
+    {
+        await cts.CancelAsync();
+    }
+});
 
 // Polling loop: drives the real signed-pull, dedup, persistence and banner path.
 // Settings are reloaded every cycle so the operator can change endpoint, channel,
@@ -103,7 +120,7 @@ try
         {
             lock (pollGate)
             {
-                if (RunOnePollCycle(state, desktopNotifications, startupBackfillPending))
+                if (RunOnePollCycle(state, desktopNotifications, cts.Token, startupBackfillPending))
                 {
                     startupBackfillPending = false;
                 }
@@ -146,28 +163,27 @@ try
         try
         {
             var delaySeconds = state.NextPollDelaySeconds;
-            if (OperatingSystem.IsMacOS())
-            {
-                using var wait = CancellationTokenSource.CreateLinkedTokenSource(cts.Token);
-                wait.CancelAfter(TimeSpan.FromSeconds(delaySeconds));
-                try { await networkChanges.Reader.WaitToReadAsync(wait.Token); }
-                catch (OperationCanceledException) when (!cts.IsCancellationRequested) { }
-                while (networkChanges.Reader.TryRead(out _)) { }
-            }
-            else await Task.Delay(TimeSpan.FromSeconds(delaySeconds), cts.Token);
+            using var wait = CancellationTokenSource.CreateLinkedTokenSource(cts.Token);
+            wait.CancelAfter(TimeSpan.FromSeconds(delaySeconds));
+            try { await networkChanges.Reader.WaitToReadAsync(wait.Token); }
+            catch (OperationCanceledException) when (!cts.IsCancellationRequested) { }
+            while (networkChanges.Reader.TryRead(out _)) { }
         }
-        catch (TaskCanceledException)
+        catch (OperationCanceledException) when (cts.IsCancellationRequested)
         {
             break;
         }
     }
 }
-catch (OperationCanceledException)
+catch (OperationCanceledException) when (cts.IsCancellationRequested)
 {
     // expected on stop
 }
 
-if (OperatingSystem.IsMacOS()) NetworkChange.NetworkAddressChanged -= NetworkChanged;
+AppDomain.CurrentDomain.ProcessExit -= OnProcessExit;
+await pipeCts.CancelAsync();
+await controlTask;
+NetworkChange.NetworkAddressChanged -= NetworkChanged;
 Console.WriteLine($"RemoteNotifications.Service stopping pid={pid}");
 return 0;
 
@@ -178,6 +194,7 @@ return 0;
 static bool RunOnePollCycle(
     WorkerState state,
     INotificationService? desktopNotifications,
+    CancellationToken cancellationToken,
     bool startupBackfill = false)
 {
     var settingsStore = state.SettingsStore;
@@ -211,7 +228,7 @@ static bool RunOnePollCycle(
     var waterline = performBackfill ? "" : persistedWaterline;
     var pull = poller.PullAsync(
         waterline,
-        CancellationToken.None,
+        cancellationToken,
         performBackfill ? RemoteNotificationsLegacyStore.MaximumMessages : null)
         .GetAwaiter()
         .GetResult();
@@ -278,7 +295,7 @@ static bool RunOnePollCycle(
     // hundreds of old Windows banners after every worker restart.
     var shown = performBackfill
         ? 0
-        : DispatchBanners(accepted, settings.KeepWindowsBanners, desktopNotifications);
+        : DispatchBanners(accepted, settings.KeepWindowsBanners, desktopNotifications, cancellationToken);
     state.RecordPoll(pull.State, pull.Error, pull.Notifications.Count, accepted.Count, shown);
     return true;
 }
@@ -289,7 +306,8 @@ static bool RunOnePollCycle(
 static int DispatchBanners(
     IReadOnlyList<RemoteNotificationRecord> accepted,
     bool keepWindowsBanners,
-    INotificationService? desktopNotifications)
+    INotificationService? desktopNotifications,
+    CancellationToken cancellationToken)
 {
     if (!OperatingSystem.IsWindows() && desktopNotifications is null)
     {
@@ -323,17 +341,19 @@ static int DispatchBanners(
                     {
                         SuppressShellWindow = true
                     });
+                using var delivery = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                delivery.CancelAfter(TimeSpan.FromSeconds(5));
                 desktopNotifications.PublishAsync(
                     new DesktopNotificationRequest(
                         envelope.MessageId,
                         envelope.Title,
                         envelope.Body,
                         productActivationUri.AbsoluteUri),
-                    CancellationToken.None).GetAwaiter().GetResult();
+                    delivery.Token).WaitAsync(delivery.Token).GetAwaiter().GetResult();
                 shown++;
             }
         }
-        catch (Exception ex)
+        catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
         {
             try { Console.Error.WriteLine($"RemoteNotifications.Service toast error: {ex.Message}"); } catch { }
         }
@@ -381,136 +401,20 @@ static string NormalizeToastText(string value, int maximumLength)
         : $"{cleaned[..(maximumLength - 3)]}...";
 }
 
-// ---------------------------------------------------------------------------
-// Control pipe. Speaks the Chromium native-messaging wire format (4-byte LE length
-// header + UTF-8 JSON body), matching the ScreenEase Service Unit so a single
-// ServiceManager readiness probe and command shape works across units.
-// ---------------------------------------------------------------------------
-static async Task ServeControlPipe(
-    string name,
-    WorkerState state,
-    object pollGate,
-    INotificationService? desktopNotifications,
-    CancellationToken cancellationToken)
-{
-    while (!cancellationToken.IsCancellationRequested)
-    {
-        NamedPipeServerStream? server = null;
-        try
-        {
-            server = MptNamedPipePolicy.CreateServer(name);
-            await server.WaitForConnectionAsync(cancellationToken);
-
-            await ServeControlClient(server, state, pollGate, desktopNotifications, cancellationToken);
-        }
-        catch (OperationCanceledException)
-        {
-            break;
-        }
-        catch (Exception ex)
-        {
-            try { Console.Error.WriteLine($"RemoteNotifications.Service pipe error: {ex.Message}"); } catch { }
-        }
-        finally
-        {
-            server?.Dispose();
-        }
-    }
-}
-
-static async Task ServeControlSocket(
-    string path,
-    WorkerState state,
-    object pollGate,
-    INotificationService? desktopNotifications,
-    CancellationToken cancellationToken)
-{
-    path = Path.GetFullPath(path);
-    Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-    if (File.Exists(path))
-    {
-        File.Delete(path);
-    }
-
-    using var listener = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
-    listener.Bind(new UnixDomainSocketEndPoint(path));
-    HardenSocketPermissions(path);
-    listener.Listen(8);
-    try
-    {
-        while (!cancellationToken.IsCancellationRequested)
-        {
-            try
-            {
-                using var client = await listener.AcceptAsync(cancellationToken);
-                await using var stream = new NetworkStream(client, ownsSocket: false);
-                await ServeControlClient(stream, state, pollGate, desktopNotifications, cancellationToken);
-            }
-            catch (OperationCanceledException)
-            {
-                break;
-            }
-            catch (Exception ex)
-            {
-                try { Console.Error.WriteLine($"RemoteNotifications.Service socket error: {ex.Message}"); } catch { }
-            }
-        }
-    }
-    finally
-    {
-        if (File.Exists(path))
-        {
-            File.Delete(path);
-        }
-    }
-}
-
-static async Task ServeControlClient(
-    Stream stream,
-    WorkerState state,
-    object pollGate,
-    INotificationService? desktopNotifications,
-    CancellationToken cancellationToken)
-{
-    while (!cancellationToken.IsCancellationRequested)
-    {
-        var request = await ReadFramedMessageAsync(stream, cancellationToken);
-        if (request is null)
-        {
-            return;
-        }
-
-        var command = ExtractCommand(request);
-        object? data = command switch
-        {
-            "ping" => new { pong = true },
-            "state" or "get_state" => state.ToStateObject(),
-            "poll" => HandlePoll(state, pollGate, desktopNotifications),
-            "inject" => HandleInject(request, state, pollGate, desktopNotifications),
-            _ => null
-        };
-        var ok = data is not null;
-        await WriteFramedMessageAsync(stream, new
-        {
-            ok,
-            command,
-            data,
-            error = ok ? null : $"Unknown command '{command}'."
-        }, cancellationToken);
-    }
-}
-
 // `inject` writes a unique test message straight into the persisted history so the
 // process tests and the Shell "trigger test message" acceptance can prove the worker
 // owns persistence and the Surface reads it back without any UI involvement.
 static object HandlePoll(
     WorkerState state,
     object pollGate,
-    INotificationService? desktopNotifications)
+    INotificationService? desktopNotifications,
+    CancellationToken cancellationToken)
 {
+    var revision = state.PollRevision;
     lock (pollGate)
     {
-        RunOnePollCycle(state, desktopNotifications);
+        if (state.PollRevision == revision)
+            RunOnePollCycle(state, desktopNotifications, cancellationToken);
         return state.ToStateObject();
     }
 }
@@ -519,18 +423,20 @@ static object HandleInject(
     JsonDocument request,
     WorkerState state,
     object pollGate,
-    INotificationService? desktopNotifications)
+    INotificationService? desktopNotifications,
+    CancellationToken cancellationToken)
 {
     lock (pollGate)
     {
-        return HandleInjectCore(request, state, desktopNotifications);
+        return HandleInjectCore(request, state, desktopNotifications, cancellationToken);
     }
 }
 
 static object HandleInjectCore(
     JsonDocument request,
     WorkerState state,
-    INotificationService? desktopNotifications)
+    INotificationService? desktopNotifications,
+    CancellationToken cancellationToken)
 {
     var idSuffix = Guid.NewGuid().ToString("N")[..8];
     var now = DateTimeOffset.UtcNow;
@@ -578,7 +484,7 @@ static object HandleInjectCore(
     labels.Insert(0, label);
     store.SaveKnownLabels(labels);
 
-    var shown = DispatchBanners([record], false, desktopNotifications);
+    var shown = DispatchBanners([record], false, desktopNotifications, cancellationToken);
     state.RecordInject(stableId, shown);
     return new
     {
@@ -592,34 +498,6 @@ static object HandleInjectCore(
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
-static void HardenSocketPermissions(string path)
-{
-    if (OperatingSystem.IsWindows())
-    {
-        return;
-    }
-
-    try
-    {
-        File.SetUnixFileMode(
-            path,
-            UnixFileMode.UserRead | UnixFileMode.UserWrite);
-    }
-    catch (Exception exception) when (
-        exception is IOException or UnauthorizedAccessException or
-            PlatformNotSupportedException)
-    {
-        try
-        {
-            Console.Error.WriteLine(
-                $"RemoteNotifications.Service could not harden socket permissions: {exception.Message}");
-        }
-        catch
-        {
-        }
-    }
-}
-
 static string ReadRequestString(
     JsonDocument request,
     string name,
@@ -670,68 +548,6 @@ static bool TryParse(string value, out DateTimeOffset parsed)
         out parsed);
 }
 
-static async Task<JsonDocument?> ReadFramedMessageAsync(Stream stream, CancellationToken cancellationToken)
-{
-    var header = new byte[4];
-    var read = 0;
-    while (read < 4)
-    {
-        var n = await stream.ReadAsync(header.AsMemory(read, 4 - read), cancellationToken);
-        if (n == 0)
-        {
-            return read == 0 ? null : throw new EndOfStreamException();
-        }
-        read += n;
-    }
-
-    var length = BinaryPrimitives.ReadInt32LittleEndian(header);
-    if (length <= 0 || length > 1024 * 1024)
-    {
-        throw new InvalidDataException($"Invalid message length {length}");
-    }
-
-    var payload = new byte[length];
-    read = 0;
-    while (read < length)
-    {
-        var n = await stream.ReadAsync(payload.AsMemory(read, length - read), cancellationToken);
-        if (n == 0)
-        {
-            throw new EndOfStreamException();
-        }
-        read += n;
-    }
-
-    return JsonDocument.Parse(payload);
-}
-
-static async Task WriteFramedMessageAsync(Stream stream, object message, CancellationToken cancellationToken)
-{
-    var json = JsonSerializer.SerializeToUtf8Bytes(message, new JsonSerializerOptions
-    {
-        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
-        DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull
-    });
-
-    var header = new byte[4];
-    BinaryPrimitives.WriteInt32LittleEndian(header, json.Length);
-    await stream.WriteAsync(header, cancellationToken);
-    await stream.WriteAsync(json, cancellationToken);
-    await stream.FlushAsync(cancellationToken);
-}
-
-static string ExtractCommand(JsonDocument doc)
-{
-    foreach (var key in new[] { "command", "type", "action" })
-    {
-        if (doc.RootElement.TryGetProperty(key, out var el) && el.ValueKind == JsonValueKind.String)
-        {
-            return el.GetString()?.Trim().ToLowerInvariant() ?? "state";
-        }
-    }
-    return "state";
-}
-
 static string? GetOption(string[] args, string name)
 {
     for (var i = 0; i < args.Length - 1; i++)
@@ -761,6 +577,8 @@ sealed class WorkerState
         InboxStore = new RemoteNotificationsLegacyStore(SettingsStore);
     }
 
+    private long _pollRevision;
+    public long PollRevision => Interlocked.Read(ref _pollRevision);
     private readonly object _gate = new();
     private string _connectionState = "starting";
     private string _lastPoll = "never";
@@ -808,6 +626,7 @@ sealed class WorkerState
     {
         lock (_gate)
         {
+            Interlocked.Increment(ref _pollRevision);
             _consecutiveFailures = state is "ok" or "idle" ? 0 : Math.Min(4, _consecutiveFailures + 1);
             _connectionState = state;
             _lastError = error;
@@ -845,6 +664,7 @@ sealed class WorkerState
     {
         lock (_gate)
         {
+            Interlocked.Increment(ref _pollRevision);
             _consecutiveFailures = Math.Min(4, _consecutiveFailures + 1);
             _connectionState = "error";
             _lastError = message;

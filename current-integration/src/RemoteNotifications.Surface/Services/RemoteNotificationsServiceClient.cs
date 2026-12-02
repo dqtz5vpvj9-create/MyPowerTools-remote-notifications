@@ -108,6 +108,8 @@ public sealed class RemoteNotificationsServiceClient : IRemoteNotificationsServi
         await stream.WriteAsync(payload, timeout.Token).ConfigureAwait(false);
         await stream.FlushAsync(timeout.Token).ConfigureAwait(false);
 
+        if (command == "poll")
+            timeout.CancelAfter(RemoteNotificationHttpPoller.ServicePollDeadline);
         var responseHeader = new byte[4];
         await ReadExactlyAsync(stream, responseHeader, timeout.Token).ConfigureAwait(false);
         var length = BinaryPrimitives.ReadInt32LittleEndian(responseHeader);

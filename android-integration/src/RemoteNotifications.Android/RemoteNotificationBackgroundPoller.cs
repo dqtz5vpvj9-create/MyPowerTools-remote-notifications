@@ -83,65 +83,43 @@ internal sealed class RemoteNotificationBackgroundPoller : IAsyncDisposable
             _lifetime = lifetime;
             _active = true;
             _loop = Task.Run(() => LoopAsync(lifetime.Token), CancellationToken.None);
+            _onStateChanged(true);
         }
         finally
         {
             _gate.Release();
         }
 
-        _onStateChanged(true);
         return true;
     }
 
     public async Task<bool> StopAsync()
     {
-        CancellationTokenSource? lifetime;
-        Task? loop;
-        IDisposable? lease;
         await _gate.WaitAsync().ConfigureAwait(false);
         try
         {
-            if (!_active)
+            if (!_active) return false;
+            try
             {
-                return false;
+                await _lifetime!.CancelAsync().ConfigureAwait(false);
+                await _loop!.ConfigureAwait(false);
             }
-
-            lifetime = _lifetime;
-            loop = _loop;
-            lease = _lease;
-            _lifetime = null;
-            _loop = null;
-            _lease = null;
-            _active = false;
+            finally
+            {
+                _lifetime!.Dispose();
+                _lease?.Dispose();
+                _lifetime = null;
+                _loop = null;
+                _lease = null;
+                _active = false;
+                _onStateChanged(false);
+            }
+            return true;
         }
         finally
         {
             _gate.Release();
         }
-
-        if (lifetime is not null)
-        {
-            await lifetime.CancelAsync().ConfigureAwait(false);
-        }
-
-        if (loop is not null)
-        {
-            try
-            {
-                await loop.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
-            }
-            catch (Exception exception) when (exception is TimeoutException or OperationCanceledException)
-            {
-                // The loop observes cancellation between pulls; a bounded wait keeps Stop honest
-                // without blocking the caller on a stuck network call that already has its own
-                // 15 second attempt timeout.
-            }
-        }
-
-        lifetime?.Dispose();
-        lease?.Dispose();
-        _onStateChanged(false);
-        return true;
     }
 
     private async Task LoopAsync(CancellationToken cancellationToken)
@@ -165,7 +143,7 @@ internal sealed class RemoteNotificationBackgroundPoller : IAsyncDisposable
             {
                 await DelayAsync(_intervalProvider(), cancellationToken).ConfigureAwait(false);
             }
-            catch (OperationCanceledException)
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
                 break;
             }

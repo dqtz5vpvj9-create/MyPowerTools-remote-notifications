@@ -12,6 +12,35 @@ namespace RemoteNotifications.Android.Tests;
 /// </summary>
 public sealed class ModuleBehaviourTests
 {
+    [Fact]
+    public async Task Restart_waits_for_stopped_pull_to_release_its_lease()
+    {
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var canceled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var activity = new FakeBackgroundActivityService();
+        await using var poller = new RemoteNotificationBackgroundPoller(activity, async token =>
+        {
+            using var registration = token.Register(() => canceled.TrySetResult());
+            entered.TrySetResult();
+            await release.Task;
+        }, () => TimeSpan.FromHours(1), _ => { }, _ => { });
+        await poller.StartAsync(default);
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var stopping = poller.StopAsync();
+        try
+        {
+            await canceled.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            var restarting = poller.StartAsync(default);
+            Assert.False(restarting.IsCompleted);
+            Assert.Equal(1, activity.AcquireCount);
+            release.SetResult();
+            Assert.True(await stopping);
+            Assert.True(await restarting);
+        }
+        finally { release.TrySetResult(); }
+    }
+
     private static RemoteNotificationPullResult Result(params RemoteNotificationRecord[] records) =>
         records.Length == 0
             ? new RemoteNotificationPullResult("idle", [], "")

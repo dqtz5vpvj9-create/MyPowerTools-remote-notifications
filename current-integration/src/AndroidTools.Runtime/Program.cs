@@ -236,18 +236,25 @@ public sealed class AndroidToolsModuleControlService : ModuleControl.ModuleContr
     public override async Task<CommandExecution> ExecuteCommand(ExecuteCommandRequest request, ServerCallContext context)
     {
         var args = ToJsonArgs(request);
-        var result = await _registry.Get(request.ModuleId).ExecuteCommandAsync(
-            new CommandRequest(request.InvocationId, request.CommandId, args),
-            context.CancellationToken);
-
-        return ToGrpcCommandExecution(result);
+        using var invocation = RegisterInvocation(request.InvocationId, context.CancellationToken);
+        try
+        {
+            var result = await _registry.Get(request.ModuleId).ExecuteCommandAsync(
+                new CommandRequest(request.InvocationId, request.CommandId, args), invocation.Token);
+            if (invocation.IsCancellationRequested)
+                throw new RpcException(new Status(StatusCode.Cancelled, "Invocation canceled."));
+            return ToGrpcCommandExecution(result);
+        }
+        finally
+        {
+            _commandCancellations.TryRemove(request.InvocationId, out _);
+        }
     }
 
     public override async Task ExecuteCommandStream(ExecuteCommandRequest request, IServerStreamWriter<CommandExecutionEvent> responseStream, ServerCallContext context)
     {
         var args = ToJsonArgs(request);
-        using var linkedCancellation = CancellationTokenSource.CreateLinkedTokenSource(context.CancellationToken);
-        _commandCancellations[request.InvocationId] = linkedCancellation;
+        using var linkedCancellation = RegisterInvocation(request.InvocationId, context.CancellationToken);
         try
         {
             await foreach (var evt in _registry.Get(request.ModuleId)
@@ -369,11 +376,24 @@ public sealed class AndroidToolsModuleControlService : ModuleControl.ModuleContr
         }
     }
 
+    private CancellationTokenSource RegisterInvocation(string invocationId, CancellationToken caller)
+    {
+        var source = CancellationTokenSource.CreateLinkedTokenSource(caller);
+        if (_commandCancellations.TryAdd(invocationId, source))
+            return source;
+        source.Dispose();
+        throw new RpcException(new Status(StatusCode.AlreadyExists, "Invocation is already running."));
+    }
+
     public override Task<CancelCommandResponse> CancelCommand(CancelCommandRequest request, ServerCallContext context)
     {
         if (_commandCancellations.TryGetValue(request.InvocationId, out var cancellation))
         {
-            cancellation.Cancel();
+            try { cancellation.Cancel(); }
+            catch (ObjectDisposedException)
+            {
+                return Task.FromResult(new CancelCommandResponse { Accepted = false, Message = "Invocation has completed." });
+            }
             return Task.FromResult(new CancelCommandResponse
             {
                 Accepted = true,

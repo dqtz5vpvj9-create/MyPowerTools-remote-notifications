@@ -18,6 +18,9 @@
 
   <ItemGroup>
     <Using Include="Xunit" />
+    <ProjectReference Include="../../src/AndroidTools.MyPowerTools/AndroidTools.MyPowerTools.csproj" Aliases="AndroidAdapter" />
+    <Compile Include="../../src/RemoteNotifications.Service/NotificationControlServer.cs" Link="Product/NotificationControlServer.cs" />
+    <ProjectReference Include="../../../../../src/MyPowerTools.Ipc.Shared/MyPowerTools.Ipc.Shared.csproj" />
     <ProjectReference Include="..\..\..\..\..\src\MyPowerTools.Abstractions\MyPowerTools.Abstractions.csproj" />
     <Compile Include="..\..\src\RemoteNotifications.Service\ProductActivationLauncher.cs"
              Link="Product\ProductActivationLauncher.cs" />

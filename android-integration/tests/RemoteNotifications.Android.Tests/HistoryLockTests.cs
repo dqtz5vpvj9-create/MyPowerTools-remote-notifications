@@ -144,8 +144,9 @@ public sealed class HistoryLockTests
         {
             if (File.Exists(historyPath))
             {
-                // The file must always be readable: the lock serializes the read-modify-write.
-                _ = JsonNode.Parse(await File.ReadAllTextAsync(historyPath));
+                // Observe the atomic snapshot without blocking a simultaneous rename on Windows.
+                using var snapshotStream = new FileStream(historyPath, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+                _ = await JsonNode.ParseAsync(snapshotStream);
             }
 
             await Task.Delay(20);

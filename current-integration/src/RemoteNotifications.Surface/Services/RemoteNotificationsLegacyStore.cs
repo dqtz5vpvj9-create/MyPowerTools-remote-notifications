@@ -477,11 +477,34 @@ sealed class RemoteNotificationsLegacyStore : IRemoteNotificationsStore
 
         try
         {
-            return JsonSerializer.Deserialize<PersistedState>(
+            var state = JsonSerializer.Deserialize<PersistedState>(
                 File.ReadAllText(_statePath),
                 JsonOptions) ?? new PersistedState();
+            state.Messages ??= [];
+            state.Messages.RemoveAll(message => message is null || string.IsNullOrWhiteSpace(message.Message));
+            for (var i = 0; i < state.Messages.Count; i++)
+            {
+                var message = state.Messages[i];
+                if (message.Id is not null && message.Channel is not null && message.Icon is not null &&
+                    message.Timestamp is not null && message.ServerTimestamp is not null && message.SessionId is not null &&
+                    message.SessionName is not null && message.SourceClient is not null && message.SourceEventId is not null &&
+                    message.SourceMessageId is not null && message.ContentKind is not null && message.StopReason is not null)
+                    continue;
+                state.Messages[i] = message with
+                {
+                    Id = message.Id ?? "", Channel = message.Channel ?? "", Icon = message.Icon ?? "",
+                    Timestamp = message.Timestamp ?? "", ServerTimestamp = message.ServerTimestamp ?? "",
+                    SessionId = message.SessionId ?? "", SessionName = message.SessionName ?? "",
+                    SourceClient = message.SourceClient ?? "", SourceEventId = message.SourceEventId ?? "",
+                    SourceMessageId = message.SourceMessageId ?? "", ContentKind = message.ContentKind ?? "",
+                    StopReason = message.StopReason ?? ""
+                };
+            }
+            state.KnownLabels ??= [];
+            state.SeenMessageIds ??= [];
+            return state;
         }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or JsonException)
+        catch (JsonException)
         {
             return new PersistedState();
         }

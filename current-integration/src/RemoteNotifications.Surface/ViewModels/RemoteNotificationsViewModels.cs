@@ -35,6 +35,7 @@ public sealed partial class RemoteNotificationsViewModel : MyPowerTools.Avalonia
     private string _searchQuery = "";
     private string _waterline;
     private CancellationTokenSource? _serviceRefreshCancellation;
+    private Task _serviceRefreshTask = Task.CompletedTask;
     private RemoteNotificationRecord? _latestSystemHealth;
     private RemoteNotificationsSnapshot? _lastObservedSnapshot;
     private DateTimeOffset _lastRelativeTimeRefresh;
@@ -146,7 +147,7 @@ public sealed partial class RemoteNotificationsViewModel : MyPowerTools.Avalonia
         }
 
         _serviceRefreshCancellation = new CancellationTokenSource();
-        _ = ObserveServiceAsync(_serviceRefreshCancellation.Token);
+        _serviceRefreshTask = ObserveServiceAsync(_serviceRefreshCancellation.Token);
     }
 
     public void Deactivate()
@@ -157,8 +158,9 @@ public sealed partial class RemoteNotificationsViewModel : MyPowerTools.Avalonia
             return;
         }
 
-        cancellation.Cancel();
-        cancellation.Dispose();
+        var observer = _serviceRefreshTask;
+        _serviceRefreshTask = Task.CompletedTask;
+        _ = StopObservingAsync(cancellation, observer);
     }
 
     public void OpenSearch()
@@ -258,6 +260,7 @@ public sealed partial class RemoteNotificationsViewModel : MyPowerTools.Avalonia
             return;
         }
 
+        var previousState = ConnectionState;
         try
         {
             if (_serviceClient is not null)
@@ -377,9 +380,10 @@ public sealed partial class RemoteNotificationsViewModel : MyPowerTools.Avalonia
 
             NotifyMessageViewChanged(HasVisibleMessageSourcesChanged(visibleBefore));
         }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        catch (Exception exception) when (cancellationToken.IsCancellationRequested)
         {
-            throw;
+            ConnectionState = previousState;
+            throw new OperationCanceledException("Notification sync was canceled.", exception, cancellationToken);
         }
         catch (Exception exception)
         {
@@ -395,6 +399,17 @@ public sealed partial class RemoteNotificationsViewModel : MyPowerTools.Avalonia
         }
     }
 
+    private static async Task StopObservingAsync(CancellationTokenSource activation, Task observer)
+    {
+        try
+        {
+            await activation.CancelAsync().ConfigureAwait(false);
+            await observer.ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (activation.IsCancellationRequested) { }
+        finally { activation.Dispose(); }
+    }
+
     private async Task ObserveServiceAsync(CancellationToken cancellationToken)
     {
         (string Latest, int TotalAccepted, int InjectCount, int Fetched, int Shown)? lastRevision = null;
@@ -405,14 +420,15 @@ public sealed partial class RemoteNotificationsViewModel : MyPowerTools.Avalonia
                 var state = await _serviceClient!.GetStateAsync(cancellationToken).ConfigureAwait(false);
                 var currentRevision = (state.Latest, state.TotalAccepted, state.InjectCount, state.Fetched, state.Shown);
                 var snapshotChanged = lastRevision != currentRevision;
-                lastRevision = currentRevision;
 
                 await Dispatcher.UIThread.InvokeAsync(() =>
                 {
+                    if (cancellationToken.IsCancellationRequested) return;
                     ApplyServiceState(state);
                     if (snapshotChanged)
                     {
                         ReloadPersistedSnapshot();
+                        lastRevision = currentRevision;
                     }
                     else
                     {
@@ -428,6 +444,7 @@ public sealed partial class RemoteNotificationsViewModel : MyPowerTools.Avalonia
             {
                 await Dispatcher.UIThread.InvokeAsync(() =>
                 {
+                    if (cancellationToken.IsCancellationRequested) return;
                     ConnectionState = "error";
                     LastError = exception.Message;
                 });

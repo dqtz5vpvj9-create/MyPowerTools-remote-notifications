@@ -6,6 +6,30 @@ namespace RemoteNotifications.Configuration.Tests;
 public sealed class RemoteNotificationsLegacyStoreTests
 {
     [Fact]
+    public void Transient_history_read_failure_never_replaces_an_existing_inbox()
+    {
+        using var fixture = TestDirectory.Create();
+        var store = NewStore(fixture);
+        store.SaveMessages([Message("saved", "original", DateTimeOffset.UtcNow)]);
+        using (new FileStream(Path.Combine(fixture.Path, "history.json"), FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            Assert.ThrowsAny<IOException>(() => store.SaveFilter("label"));
+        Assert.Equal("saved", Assert.Single(store.Load().MessagesOldestFirst).Id);
+    }
+
+    [Theory]
+    [InlineData("{\"Messages\":null,\"KnownLabels\":null,\"SeenMessageIds\":null}")]
+    [InlineData("{\"Messages\":[null,{}]}")]
+    public void Damaged_history_can_accept_the_next_message(string json)
+    {
+        using var fixture = TestDirectory.Create();
+        File.WriteAllText(Path.Combine(fixture.Path, "history.json"), json);
+        var store = NewStore(fixture);
+        Assert.Empty(store.Load().MessagesOldestFirst);
+        store.SaveMessages([Message("next", "received", DateTimeOffset.UtcNow)]);
+        Assert.Equal("next", Assert.Single(store.Load().MessagesOldestFirst).Id);
+    }
+
+    [Fact]
     public void Cached_inbox_observes_another_store_write_and_local_read_state_changes()
     {
         using var fixture = TestDirectory.Create();
