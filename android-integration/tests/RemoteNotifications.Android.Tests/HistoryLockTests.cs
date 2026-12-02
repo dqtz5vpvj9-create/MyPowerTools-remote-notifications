@@ -87,7 +87,8 @@ public sealed class HistoryLockTests
         {
             RedirectStandardOutput = true,
             RedirectStandardError = true,
-            UseShellExecute = false
+            UseShellExecute = false,
+            CreateNoWindow = true
         };
         startInfo.ArgumentList.Add(TestPaths.LockProbeAssembly);
         startInfo.ArgumentList.Add(directory.Path);

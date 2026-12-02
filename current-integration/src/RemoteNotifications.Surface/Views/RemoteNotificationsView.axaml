@@ -72,29 +72,27 @@
   <Grid MaxWidth="1280"
         HorizontalAlignment="Stretch"
         RowDefinitions="Auto,Auto,Auto,Auto,Auto,*">
-    <Grid Grid.Row="0"
-          ColumnDefinitions="*,320,Auto"
-          ColumnSpacing="14"
-          MinHeight="48"
-          Margin="0,0,0,8">
-      <StackPanel Grid.Column="0"
-                  VerticalAlignment="Center">
-        <TextBlock Classes="MptPageTitle"
-                   Text="{Binding Title}"
-                   TextTrimming="CharacterEllipsis"
-                   ToolTip.Tip="{Binding Subtitle}" />
-      </StackPanel>
+    <WrapPanel Grid.Row="0"
+               ItemSpacing="14"
+               LineSpacing="6"
+               MinHeight="48"
+               Margin="0,0,0,8">
+      <TextBlock Classes="MptPageTitle"
+                 Text="{Binding Title}"
+                 VerticalAlignment="Center"
+                 TextWrapping="Wrap"
+                 ToolTip.Tip="{Binding Subtitle}" />
 
       <Expander x:Name="ConnectionExpander"
-                Grid.Column="1"
                 FontSize="{DynamicResource MptFontSizeMeta}"
                 HorizontalContentAlignment="Stretch"
                 ToolTip.Tip="Expand connection details"
                 VerticalAlignment="Center"
                 IsExpanded="False">
         <Expander.Header>
-          <Grid ColumnDefinitions="Auto,Auto,*,Auto"
+          <Grid ColumnDefinitions="Auto,Auto,Auto"
                 ColumnSpacing="8"
+                Margin="0,0,12,0"
                 MinHeight="32">
             <Border Width="20"
                     Height="20"
@@ -112,7 +110,7 @@
                        Text="{Binding StatusText}"
                        FontWeight="SemiBold"
                        VerticalAlignment="Center" />
-            <TextBlock Grid.Column="3"
+            <TextBlock Grid.Column="2"
                        Text="{Binding MessageCountText}"
                        FontSize="{DynamicResource MptFontSizeMeta}"
                        FontWeight="SemiBold"
@@ -121,6 +119,7 @@
         </Expander.Header>
           <Grid ColumnDefinitions="*,*"
                 RowDefinitions="Auto,Auto,Auto"
+                MaxWidth="360"
                 ColumnSpacing="12"
                 RowSpacing="4"
                 Margin="0,4,0,2">
@@ -152,7 +151,6 @@
       </Expander>
 
       <StackPanel x:Name="HeaderActions"
-                  Grid.Column="2"
                   Orientation="Horizontal"
                   Spacing="14"
                   VerticalAlignment="Center">
@@ -195,13 +193,12 @@
       </Grid>
       </StackPanel>
       <controls:MptButton x:Name="OverflowMenuButton"
-                          Grid.Column="2"
                           Content="☰"
                           Click="OnOverflowMenuClick"
                           ToolTip.Tip="Open notification actions"
                           IsVisible="False"
                           VerticalAlignment="Center" />
-    </Grid>
+    </WrapPanel>
 
     <Border Grid.Row="1"
             Margin="0,0,0,8"

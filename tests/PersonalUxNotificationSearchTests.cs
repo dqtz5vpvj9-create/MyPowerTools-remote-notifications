@@ -8,6 +8,32 @@ namespace PersonalUx.Tests;
 
 public sealed class PersonalUxNotificationSearchTests
 {
+    [AvaloniaTheory]
+    [InlineData("Status(StatusCode=\"Cancelled\", Detail=\"\", DebugException=\"System.OperationCanceledException: The operation was canceled.\")", "Sync was canceled. Retry when you're ready.")]
+    [InlineData("Status(StatusCode=\"Unavailable\", Detail=\"connection failed\")", "The notification service is temporarily unavailable. Try again shortly.")]
+    [InlineData("System.InvalidOperationException: unexpected diagnostic", "Check the connection and try again.")]
+    public async Task Failed_sync_keeps_diagnostics_in_collapsed_details(string diagnostic, string summary)
+    {
+        var snapshot = Snapshot();
+        var vm = new RemoteNotificationsViewModel(snapshot, new MemoryStore(snapshot),
+            new FailedPoller(diagnostic), new RemoteNotificationNoopToastPublisher(), new SettingsStore());
+
+        await vm.PollAsync();
+
+        Assert.True(vm.ShowSyncError);
+        Assert.Equal(summary, vm.ErrorSummary);
+        Assert.False(vm.IsErrorDetailsExpanded);
+        vm.ToggleErrorDetailsCommand.Execute(null);
+        Assert.True(vm.IsErrorDetailsExpanded);
+        Assert.Contains(diagnostic, vm.TechnicalErrorDetails);
+    }
+
+    private sealed class FailedPoller(string diagnostic) : IRemoteNotificationPoller
+    {
+        public Task<RemoteNotificationPullResult> PullAsync(string since, CancellationToken cancellationToken = default) =>
+            Task.FromResult(new RemoteNotificationPullResult("error", [], diagnostic));
+    }
+
     [AvaloniaFact]
     public void Global_search_includes_other_labels_and_tasks_without_losing_the_original_filter()
     {

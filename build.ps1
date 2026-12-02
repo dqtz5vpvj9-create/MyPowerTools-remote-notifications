@@ -63,6 +63,7 @@ $runtimeArguments = @(
     'publish', $runtimeProject,
     '-c', $Configuration,
     '-r', $RuntimeIdentifier,
+    "/p:RuntimeIdentifiers=$RuntimeIdentifier",
     '--self-contained', $selfContained,
     '--output', $runtimeRoot,
     "/p:MyPowerToolsRepoRoot=$MyPowerToolsRepoRoot",
@@ -72,6 +73,15 @@ $runtimeArguments = @(
 & dotnet @runtimeArguments
 if ($LASTEXITCODE -ne 0) {
     throw "Framework-dependent runtime publish for $RuntimeIdentifier failed with exit code $LASTEXITCODE"
+}
+
+# A standalone or handoff build consumes OutputRoot directly. Include the
+# assembly referenced by the bundled Remote Commands route in that same tree.
+$commandsProject = Join-Path $MyPowerToolsRepoRoot 'tools\remote-commands\current-integration\src\RemoteCommands.Surface\RemoteCommands.Surface.csproj'
+$commandsSurface = Join-Path $OutputRoot 'modules\remote-commands\ui\surface'
+& dotnet build $commandsProject @commonProperties --output $commandsSurface
+if ($LASTEXITCODE -ne 0) {
+    throw "Remote Commands Surface build failed with exit code $LASTEXITCODE"
 }
 
 Write-Host $OutputRoot

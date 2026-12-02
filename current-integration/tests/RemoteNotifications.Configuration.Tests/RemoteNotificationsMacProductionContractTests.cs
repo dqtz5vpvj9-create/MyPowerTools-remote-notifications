@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Xml.Linq;
 
 namespace RemoteNotifications.Configuration.Tests;
 
@@ -112,8 +113,13 @@ public sealed class RemoteNotificationsMacProductionContractTests
         Assert.Contains("x:Name=\"HeaderActions\"", xaml, StringComparison.Ordinal);
         Assert.Contains("x:Name=\"ConnectionExpander\"", xaml, StringComparison.Ordinal);
         Assert.Contains("x:Name=\"LabelScroller\"", xaml, StringComparison.Ordinal);
-        Assert.Contains("<StackPanel Orientation=\"Horizontal\" />", xaml, StringComparison.Ordinal);
-        Assert.DoesNotContain("<WrapPanel", xaml, StringComparison.Ordinal);
+        XNamespace ui = "https://github.com/avaloniaui";
+        XNamespace x = "http://schemas.microsoft.com/winfx/2006/xaml";
+        var labelStrip = XDocument.Parse(xaml).Descendants(ui + "ScrollViewer")
+            .Single(element => (string?)element.Attribute(x + "Name") == "LabelScroller");
+        var panel = Assert.Single(labelStrip.Descendants(ui + "ItemsPanelTemplate").Elements());
+        Assert.Equal(ui + "StackPanel", panel.Name);
+        Assert.Equal("Horizontal", (string?)panel.Attribute("Orientation"));
         Assert.Contains("CompactToolbarThreshold", responsive, StringComparison.Ordinal);
         Assert.Contains("OnOverflowMenuClick", responsive, StringComparison.Ordinal);
         Assert.Contains("UpdateResponsiveLayout", responsive, StringComparison.Ordinal);

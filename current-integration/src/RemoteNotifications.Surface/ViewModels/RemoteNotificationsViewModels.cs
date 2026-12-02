@@ -803,24 +803,18 @@ public sealed partial class RemoteNotificationsViewModel : MyPowerTools.Avalonia
             return "The local MyPowerTools service is unavailable. Restart the app, then retry.";
         }
 
-        var meaningfulLine = error
-            .Replace('\r', '\n')
-            .Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-            .AsEnumerable()
-            .Reverse()
-            .FirstOrDefault(line =>
-                !line.StartsWith("Traceback", StringComparison.OrdinalIgnoreCase) &&
-                !line.StartsWith("File ", StringComparison.OrdinalIgnoreCase) &&
-                !line.StartsWith("^", StringComparison.Ordinal));
-        if (string.IsNullOrWhiteSpace(meaningfulLine) ||
-            string.Equals(meaningfulLine, "none", StringComparison.OrdinalIgnoreCase))
+        if (error.Contains("StatusCode=\"Cancelled\"", StringComparison.OrdinalIgnoreCase) ||
+            error.Contains("OperationCanceledException", StringComparison.OrdinalIgnoreCase) ||
+            error.Contains("TaskCanceledException", StringComparison.OrdinalIgnoreCase))
         {
-            return "Check the connection and try again.";
+            return "Sync was canceled. Retry when you're ready.";
         }
 
-        const int maximumLength = 180;
-        return meaningfulLine.Length <= maximumLength
-            ? meaningfulLine
-            : $"{meaningfulLine[..(maximumLength - 1)]}…";
+        if (error.Contains("StatusCode=\"Unavailable\"", StringComparison.OrdinalIgnoreCase))
+        {
+            return "The notification service is temporarily unavailable. Try again shortly.";
+        }
+
+        return "Check the connection and try again.";
     }
 }
