@@ -97,7 +97,7 @@ public sealed partial class RemoteNotificationsServiceObserverModule
         SettingsStore.Save(validation.Settings);
         var revision = Interlocked.Increment(ref _settingsRevision);
         _ = await RemoteNotificationServiceControl.TrySendAsync(
-            "poll", null, cancellationToken).ConfigureAwait(false);
+            "poll", null, _units, cancellationToken).ConfigureAwait(false);
         return snapshot with
         {
             Revision = checked((ulong)revision),

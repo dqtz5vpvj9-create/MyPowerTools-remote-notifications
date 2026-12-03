@@ -18,6 +18,7 @@ public sealed partial class RemoteNotificationsServiceObserverModule : IMptModul
 {
     private RemoteNotificationSettingsStore? _settingsStore;
     private RemoteNotificationsLegacyStore? _store;
+    private IServiceUnitClient? _units;
     private string _sharedDataDirectory = "";
     private long _settingsRevision = 1;
     private bool _disposed;
@@ -38,6 +39,9 @@ public sealed partial class RemoteNotificationsServiceObserverModule : IMptModul
     {
         cancellationToken.ThrowIfCancellationRequested();
         _disposed = false;
+        _units = context.TryGetCapability<IServiceUnitClientFactory>("service.units", out var factory)
+            ? factory.ForTool("remote-notifications")
+            : null;
         _sharedDataDirectory = ResolveSharedToolDataDirectory(context.DataDirectory);
         Directory.CreateDirectory(_sharedDataDirectory);
         Directory.CreateDirectory(context.CacheDirectory);
@@ -59,6 +63,7 @@ public sealed partial class RemoteNotificationsServiceObserverModule : IMptModul
         var service = await RemoteNotificationServiceControl.TrySendAsync(
             "state",
             null,
+            _units,
             cancellationToken).ConfigureAwait(false);
         var snapshot = LoadSnapshot();
         var keyAvailable = File.Exists(settings.ExpandedPrivateKeyPath);
@@ -373,7 +378,7 @@ public sealed partial class RemoteNotificationsServiceObserverModule : IMptModul
         CancellationToken cancellationToken)
     {
         var response = await RemoteNotificationServiceControl.TrySendAsync(
-            command, arguments, cancellationToken).ConfigureAwait(false);
+            command, arguments, _units, cancellationToken).ConfigureAwait(false);
         if (!response.Connected || response.Data is null)
         {
             return Failed(

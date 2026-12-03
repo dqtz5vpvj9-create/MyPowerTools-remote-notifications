@@ -3,6 +3,7 @@ using System.IO.Pipes;
 using System.Net.Sockets;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using MyPowerTools.Abstractions;
 
 namespace AndroidTools.MyPowerTools;
 
@@ -14,28 +15,118 @@ internal sealed record RemoteNotificationServiceControlResult(
 
 internal static class RemoteNotificationServiceControl
 {
+    private const string UnitId = "remote-notifications.service";
     private const string PipeName = "remote-notifications.core";
     private const int MaximumFrameBytes = 1024 * 1024;
     private static readonly TimeSpan CommandTimeout = TimeSpan.FromSeconds(8);
     private static readonly TimeSpan StatusProbeTimeout = TimeSpan.FromMilliseconds(500);
+    private static readonly TimeSpan ConnectTimeout = TimeSpan.FromMilliseconds(2000);
+    private static readonly TimeSpan RecoveryTimeout = TimeSpan.FromSeconds(12);
+
+    public static Task<RemoteNotificationServiceControlResult> TrySendAsync(
+        string command,
+        JsonObject? arguments,
+        CancellationToken cancellationToken)
+        => TrySendAsync(command, arguments, units: null, cancellationToken);
 
     public static async Task<RemoteNotificationServiceControlResult> TrySendAsync(
         string command,
         JsonObject? arguments,
+        IServiceUnitClient? units,
         CancellationToken cancellationToken)
     {
         var endpoint = OperatingSystem.IsWindows()
             ? PipeName
             : ResolveSocketPath();
-        var operationTimeout = string.Equals(command, "state", StringComparison.Ordinal)
+        var isPassiveProbe = string.Equals(command, "state", StringComparison.Ordinal);
+        var operationTimeout = isPassiveProbe
             ? StatusProbeTimeout
             : CommandTimeout;
+
+        var firstAttempt = await TrySendOnceAsync(endpoint, command, arguments, operationTimeout, cancellationToken)
+            .ConfigureAwait(false);
+        if (firstAttempt.Connected || units is null || cancellationToken.IsCancellationRequested)
+        {
+            return firstAttempt;
+        }
+
+        var recovered = await TryRecoverUnitAsync(units, isPassiveProbe, cancellationToken)
+            .ConfigureAwait(false);
+        if (!recovered)
+        {
+            return firstAttempt;
+        }
+
+        // After restarting/starting the unit, allow a short post-recovery connect/read budget.
+        var retryTimeout = isPassiveProbe ? TimeSpan.FromSeconds(3) : CommandTimeout;
+        return await TrySendOnceAsync(endpoint, command, arguments, retryTimeout, cancellationToken)
+            .ConfigureAwait(false);
+    }
+
+    private static async Task<bool> TryRecoverUnitAsync(
+        IServiceUnitClient units,
+        bool isPassiveProbe,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            timeout.CancelAfter(RecoveryTimeout);
+
+            var list = await units.ListAsync(timeout.Token).AsTask().WaitAsync(timeout.Token).ConfigureAwait(false);
+            var unit = list.FirstOrDefault(u => string.Equals(u.Id, UnitId, StringComparison.OrdinalIgnoreCase));
+            if (unit is null)
+            {
+                await units.ReloadAsync(timeout.Token).AsTask().WaitAsync(timeout.Token).ConfigureAwait(false);
+                list = await units.ListAsync(timeout.Token).AsTask().WaitAsync(timeout.Token).ConfigureAwait(false);
+                unit = list.FirstOrDefault(u => string.Equals(u.Id, UnitId, StringComparison.OrdinalIgnoreCase));
+            }
+
+            if (unit is null)
+            {
+                return false;
+            }
+
+            // On macOS, a passive status probe must not auto-start a deliberately inactive unit.
+            if (OperatingSystem.IsMacOS() && isPassiveProbe && unit.State == ServiceUnitState.Inactive)
+            {
+                return false;
+            }
+
+            var updated = unit.State is ServiceUnitState.Active or ServiceUnitState.Degraded
+                ? await units.RestartAsync(UnitId, timeout.Token).AsTask().WaitAsync(timeout.Token).ConfigureAwait(false)
+                : await units.StartAsync(UnitId, timeout.Token).AsTask().WaitAsync(timeout.Token).ConfigureAwait(false);
+            return updated.State is ServiceUnitState.Active or ServiceUnitState.Degraded;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static async Task<RemoteNotificationServiceControlResult> TrySendOnceAsync(
+        string endpoint,
+        string command,
+        JsonObject? arguments,
+        TimeSpan operationTimeout,
+        CancellationToken cancellationToken)
+    {
         try
         {
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(
                 cancellationToken);
             timeout.CancelAfter(operationTimeout);
-            await using var stream = await ConnectAsync(endpoint, timeout.Token)
+            using var connectTimeout = CancellationTokenSource.CreateLinkedTokenSource(timeout.Token);
+            if (ConnectTimeout < operationTimeout)
+            {
+                connectTimeout.CancelAfter(ConnectTimeout);
+            }
+
+            await using var stream = await ConnectAsync(endpoint, connectTimeout.Token)
                 .ConfigureAwait(false);
             var request = new JsonObject { ["command"] = command };
             if (arguments is not null)
